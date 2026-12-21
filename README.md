@@ -42,7 +42,9 @@ Request functions: `create_checkout_session`, `retrieve_checkout_session`,
 `create_login_link`, `oauth_token`, `create_tax_account_session`,
 `retrieve_tax_settings`, `list_tax_registrations`, `create_tax_location`,
 `create_tax_product`, and the low-level `request(T, method, path; ...)` escape
-hatch for endpoints without a dedicated wrapper.
+hatch for endpoints without a dedicated wrapper. Pass an uppercase method and a
+relative path such as `"v1/customers"`. The client encodes the individual path
+segments. Pass query parameters separately with `query`.
 
 Webhooks:
 

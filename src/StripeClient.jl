@@ -65,18 +65,10 @@ StripeClient.with_stripe(ENV["STRIPE_SECRET_KEY"]) do
 end
 ```
 """
-function _has_control_chars(s::String)::Bool
-    for b in codeunits(s)
-        (b < 0x20 || b == 0x7f) && return true
-    end
-    return false
-end
-
 function with_stripe(f::F, api_key::String; base_url::String = API_BASE_URL,
                      timeout::Int = TIMEOUT_SECONDS) where {F}
-    _has_control_chars(api_key) &&
-        throw(ArgumentError("Stripe API key contains invalid control characters"))
-    client = isempty(api_key) ? nothing : Client(api_key, base_url, timeout)
+    _validate_header("Authorization", api_key)
+    client = isempty(api_key) ? nothing : Client(api_key, String(rstrip(base_url, '/')), timeout)
     @with STRIPE_CLIENT => client f()
 end
 
@@ -172,8 +164,6 @@ function error_message(e::HTTP.StatusError)::String
     return "Stripe rejected the request (HTTP $(e.status))"
 end
 
-_error_message(e::HTTP.StatusError)::String = error_message(e)
-
 """
     permanent_request_error_message(e) -> Union{String,Nothing}
 
@@ -186,7 +176,7 @@ anything worth retrying: network failures, timeouts, rate limits, and Stripe's
 @noinline function permanent_request_error_message(@nospecialize(e))::Union{String,Nothing}
     e isa HTTP.StatusError || return nothing
     e.status in (400, 402, 404) || return nothing
-    return _error_message(e)
+    return error_message(e)
 end
 
 @noinline function _throw_if_unavailable(@nospecialize(e))
@@ -209,7 +199,7 @@ end
 @noinline function _throw_if_auth_error(@nospecialize(e))
     e isa HTTP.StatusError || return nothing
     e.status == 401 || e.status == 403 || return nothing
-    throw(AuthenticationError(Int(e.status), _error_message(e)))
+    throw(AuthenticationError(Int(e.status), error_message(e)))
 end
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -217,15 +207,14 @@ end
 # ══════════════════════════════════════════════════════════════════════════════
 
 function _validate_header(name::String, value::String)
-    _has_control_chars(value) &&
-        throw(ArgumentError(("Stripe header " * name) * " contains invalid control characters"))
+    any(b -> b < 0x20 || b == 0x7f, codeunits(value)) &&
+        throw(ArgumentError("Stripe header $name contains invalid control characters"))
     return value
 end
 
 function _headers(client::Client; idempotency_key::Union{String,Nothing} = nothing,
                   stripe_account::Union{String,Nothing} = nothing,
                   stripe_version::Union{String,Nothing} = nothing)
-    _validate_header("Authorization", client.api_key)
     h = Dict(
         "Authorization" => "Bearer " * client.api_key,
         "Content-Type" => "application/x-www-form-urlencoded"
@@ -320,8 +309,7 @@ end
 
 _upper_hex_nibble(n::UInt8)::UInt8 = n < 0x0a ? UInt8('0') + n : UInt8('A') + (n - 0x0a)
 
-# Percent-encodes every byte outside RFC 3986's unreserved characters. HTTP's
-# escapeuri is not used here because `juliac --trim` cannot check its internals.
+# Percent-encode every byte outside RFC 3986's unreserved characters.
 function _uri_encode(s::String)::String
     io = IOBuffer()
     for b in codeunits(s)
@@ -353,12 +341,11 @@ function _path_segment(id::String)::String
     return _uri_encode(id)
 end
 
-function _validate_request_path(path::String)::String
-    (_has_control_chars(path) || occursin("://", path) || occursin('?', path) || occursin('#', path)) &&
-        throw(ArgumentError("invalid Stripe API path"))
-    trimmed = String(lstrip(path, '/'))
-    isempty(trimmed) && throw(ArgumentError("invalid Stripe API path"))
-    return trimmed
+# Public callers supply unescaped path segments. Endpoint wrappers have
+# already encoded each resource id before calling _make_request.
+function _request_path(path::String)::String
+    relative = chopprefix(path, "/")
+    return join((_path_segment(String(part)) for part in eachsplit(relative, '/'; keepempty = true)), "/")
 end
 
 # Turns the HTTP errors that mean "Stripe refused the key" or "Stripe did not
@@ -390,12 +377,10 @@ function _make_request(::Type{T}, client::Client, method::String, path::String;
                        idempotency_key::Union{String,Nothing} = nothing,
                        stripe_account::Union{String,Nothing} = nothing,
                        stripe_version::Union{String,Nothing} = nothing) where {T}
-    clean_path = _validate_request_path(path)
-    base = String(rstrip(client.base_url, '/'))
-    url = (base * "/") * clean_path
+    url = string(client.base_url, "/", path)
     headers = _headers(client; idempotency_key, stripe_account, stripe_version)
     if query !== nothing && !isempty(query)
-        url = (url * "?") * _form_encode(form_params(query))
+        url = string(url, "?", _form_encode(form_params(query)))
     end
     body_str = body === nothing ? nothing : _form_encode(form_params(body))
     response = _send(method, url, headers, body_str, client.timeout)
@@ -410,7 +395,8 @@ end
 
 Send a Stripe REST API request to `path` (such as `"v1/customers"` or
 `"v1/payouts"`) using the scoped client from [`with_stripe`](@ref), and parse
-the JSON response as `T`. The 8-argument positional form avoids abstract keyword
+the JSON response as `T`. Pass a relative, unescaped path and supply query parameters
+separately in `query`. The 8-argument positional form avoids abstract keyword
 tuples when optional values are `Union{...,Nothing}` at runtime under
 `juliac --trim=safe`.
 """
@@ -420,8 +406,7 @@ function request(::Type{T}, method::String, path::String;
                  idempotency_key::Union{String,Nothing} = nothing,
                  stripe_account::Union{String,Nothing} = nothing,
                  stripe_version::Union{String,Nothing} = nothing)::T where {T}
-    return _make_request(T, _get_client(), method, path;
-        body, query, idempotency_key, stripe_account, stripe_version)
+    return request(T, method, path, body, query, idempotency_key, stripe_account, stripe_version)
 end
 
 function request(::Type{T}, method::String, path::String,
@@ -430,7 +415,9 @@ function request(::Type{T}, method::String, path::String,
                  idempotency_key::Union{String,Nothing},
                  stripe_account::Union{String,Nothing},
                  stripe_version::Union{String,Nothing})::T where {T}
-    return _make_request(T, _get_client(), method, path;
+    !isempty(method) && all(c -> 'A' <= c <= 'Z', method) ||
+        throw(ArgumentError("Use an uppercase Stripe request method"))
+    return _make_request(T, _get_client(), method, _request_path(path);
         body, query, idempotency_key, stripe_account, stripe_version)
 end
 
@@ -584,7 +571,8 @@ end
 
 """
 A PaymentIntent. Once `status` is `succeeded`, `latest_charge` is the id of the
-charge that collected its money ([`retrieve_charge`](@ref)).
+charge that collected its money ([`retrieve_charge`](@ref)). `payment_method` is the
+payment method ID when present.
 """
 @defaults struct PaymentIntent
     id::String
@@ -594,9 +582,9 @@ charge that collected its money ([`retrieve_charge`](@ref)).
     amount_received::Union{Int,Nothing} = nothing
     currency::Union{String,Nothing} = nothing
     latest_charge::Union{String,Nothing} = nothing
-    payment_method::Union{String,Nothing} = nothing
     application_fee_amount::Union{Int,Nothing} = nothing
     metadata::Union{Dict{String,String},Nothing} = nothing
+    payment_method::Union{String,Nothing} = nothing
 end
 
 """
@@ -1185,6 +1173,7 @@ function verify_webhook_signature(payload::String, signature::String, secret::St
                                   tolerance::Int = 300,
                                   now_unix::Integer = round(Int64, time()))::Bool
     (isempty(secret) || tolerance < 0) && return false
+    typemin(Int64) <= now_unix <= typemax(Int64) || return false
     timestamp = nothing
     signatures = String[]
     for part in split(signature, ',')
@@ -1204,12 +1193,10 @@ function verify_webhook_signature(payload::String, signature::String, secret::St
     seconds = tryparse(Int64, timestamp)
     seconds === nothing && return false
     abs(Int128(now_unix) - Int128(seconds)) <= Int128(tolerance) || return false
-    expected = bytes2hex(hmac_sha256(Vector{UInt8}(codeunits(secret)), (timestamp * ".") * payload))
+    expected = bytes2hex(hmac_sha256(Vector{UInt8}(secret), string(timestamp, ".", payload)))
     matched = false
     for s in signatures
-        if _secure_compare(expected, s)
-            matched = true
-        end
+        matched |= _secure_compare(expected, s)
     end
     return matched
 end

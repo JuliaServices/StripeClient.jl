@@ -1,6 +1,6 @@
 name = "StripeClient"
 uuid = "f63f1246-d880-4847-836e-f7377dc83271"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Jacob Quinn and contributors"]
 
 [deps]

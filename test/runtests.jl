@@ -419,6 +419,8 @@ end
         with_stub(ok("""{"id":"pi_9","object":"payment_intent","status":"succeeded","payment_method":"pm_card_1","latest_charge":"ch_9"}""")) do seen
             pi = SC.retrieve_payment_intent("pi_9")
             @test pi.payment_method == "pm_card_1"
+            old_form = SC.PaymentIntent("pi_9", "payment_intent", "succeeded", 1000, 1000, "usd", "ch_9", 25, nothing)
+            @test old_form.payment_method === nothing && old_form.application_fee_amount == 25
             @test pi.latest_charge == "ch_9"
         end
 
@@ -439,6 +441,8 @@ end
             resp2 = SC.request(Dict{String,Any}, "GET", "v1/customers", nothing, nothing, nothing, "acct_9", nothing)
             @test resp2["id"] == "cus_1"
             @test length(seen) == 2
+            SC.request(Dict{String,Any}, "GET", "v1/customers/demo name")
+            @test last(seen).target == "/v1/customers/demo%20name"
         end
 
         # Path traversal, query/fragment injection, control chars, and redirects are blocked.
@@ -452,6 +456,10 @@ end
                 @test_throws ArgumentError SC.retrieve_application_fee(bad_id)
                 @test_throws ArgumentError SC.create_login_link(bad_id)
             end
+            for path in ("", "/", "v1//accounts", "v1/./accounts", "//v1/accounts")
+                @test_throws ArgumentError SC.request(Dict{String,Any}, "GET", path)
+            end
+            @test_throws ArgumentError SC.request(Dict{String,Any}, "GET ", "v1/accounts")
             @test_throws ArgumentError SC.request(Dict{String,Any}, "GET", "https://evil.example/v1/accounts")
             @test_throws ArgumentError SC.request(Dict{String,Any}, "GET", "v1/accounts?foo=1")
             @test_throws ArgumentError SC.request(Dict{String,Any}, "GET", "v1/accounts"; idempotency_key = "k\r\nX-Evil: 1")
@@ -576,8 +584,10 @@ end
         @test !verify(old)
         @test verify(old; tolerance = 600)
         # While a secret is being rolled, Stripe signs with each secret.
-        rolled = signed(payload; secret = "whsec_old")
-        @test verify(rolled * ",v1=" * last(split(signed(payload), "v1=")))
+        stamp = 1700000000
+        rolled = signed(payload; t = stamp, secret = "whsec_old")
+        current = signed(payload; t = stamp)
+        @test verify(rolled * ",v1=" * last(split(current, "v1=")); now_unix = stamp)
         @test verify(signed(payload) * ",v0=ignored")
         @test !verify(String(last(split(signed(payload), ','))))   # no timestamp
         @test !verify("t=soon," * last(split(signed(payload), ',')))
@@ -586,6 +596,7 @@ end
         # Hardening: empty secret, negative tolerance, duplicate timestamps, and multibyte v1 strings.
         @test !SC.verify_webhook_signature(payload, signed(payload; secret = ""), "")
         @test !verify(signed(payload); tolerance = -1)
+        @test !verify(signed(payload); now_unix = typemax(UInt128))
         @test !verify("t=1700000000," * signed(payload; t = 1700000000); now_unix = 1700000000)
         @test verify(signed(payload; t = 1700000000); now_unix = 1700000000)
         @test !verify("t=1700000000,v1=" * "é"^64; now_unix = 1700000000)
