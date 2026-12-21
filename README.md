@@ -40,8 +40,11 @@ Request functions: `create_checkout_session`, `retrieve_checkout_session`,
 `retrieve_application_fee`, `create_application_fee_refund`, `create_account`,
 `retrieve_account`, `create_account_link`,
 `create_login_link`, `oauth_token`, `create_tax_account_session`,
-`retrieve_tax_settings`, `list_tax_registrations`, `create_tax_location`, and
-`create_tax_product`.
+`retrieve_tax_settings`, `list_tax_registrations`, `create_tax_location`,
+`create_tax_product`, and the low-level `request(T, method, path; ...)` escape
+hatch for endpoints without a dedicated wrapper. Pass an uppercase method and a
+relative path such as `"v1/customers"`. The client encodes the individual path
+segments. Pass query parameters separately with `query`.
 
 Webhooks:
 
@@ -61,9 +64,10 @@ event = StripeClient.construct_webhook_event(String(req.body),
   `idempotency_key`.
 - `StripeClient.SignatureVerificationError`: a webhook's signature does not
   match.
-- Any other refusal is an `HTTP.StatusError`.
-  `StripeClient.permanent_request_error_message(e)` returns Stripe's message when
-  sending the request again would fail the same way (HTTP 400, 402, or 404), and
+- Any other refusal is an `HTTP.StatusError`. `StripeClient.error_message(e)`
+  extracts Stripe's `error.message`, and
+  `StripeClient.permanent_request_error_message(e)` returns it only when sending
+  the request again would fail the same way (HTTP 400, 402, or 404), and
   `nothing` when a retry might work.
 
 ## Trimming

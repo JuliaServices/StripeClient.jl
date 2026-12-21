@@ -67,7 +67,8 @@ end
 """
 function with_stripe(f::F, api_key::String; base_url::String = API_BASE_URL,
                      timeout::Int = TIMEOUT_SECONDS) where {F}
-    client = isempty(api_key) ? nothing : Client(api_key, base_url, timeout)
+    _validate_header("Authorization", api_key)
+    client = isempty(api_key) ? nothing : Client(api_key, String(rstrip(base_url, '/')), timeout)
     @with STRIPE_CLIENT => client f()
 end
 
@@ -134,8 +135,14 @@ end
     error::Union{_ErrorDetail,Nothing} = nothing
 end
 
-# Stripe's `error.message` from a failed answer, or a line naming the status.
-function _error_message(e::HTTP.StatusError)::String
+"""
+    error_message(e::HTTP.StatusError) -> String
+
+Extract Stripe's `error.message` from a failed API response, or a fallback
+message naming the HTTP status when the response body is not Stripe's JSON error
+shape.
+"""
+function error_message(e::HTTP.StatusError)::String
     response = e.response
     raw = if response isa HTTP.Response
         body = response.body
@@ -169,7 +176,7 @@ anything worth retrying: network failures, timeouts, rate limits, and Stripe's
 @noinline function permanent_request_error_message(@nospecialize(e))::Union{String,Nothing}
     e isa HTTP.StatusError || return nothing
     e.status in (400, 402, 404) || return nothing
-    return _error_message(e)
+    return error_message(e)
 end
 
 @noinline function _throw_if_unavailable(@nospecialize(e))
@@ -192,23 +199,29 @@ end
 @noinline function _throw_if_auth_error(@nospecialize(e))
     e isa HTTP.StatusError || return nothing
     e.status == 401 || e.status == 403 || return nothing
-    throw(AuthenticationError(Int(e.status), _error_message(e)))
+    throw(AuthenticationError(Int(e.status), error_message(e)))
 end
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Requests
 # ══════════════════════════════════════════════════════════════════════════════
 
+function _validate_header(name::String, value::String)
+    any(b -> b < 0x20 || b == 0x7f, codeunits(value)) &&
+        throw(ArgumentError("Stripe header $name contains invalid control characters"))
+    return value
+end
+
 function _headers(client::Client; idempotency_key::Union{String,Nothing} = nothing,
                   stripe_account::Union{String,Nothing} = nothing,
                   stripe_version::Union{String,Nothing} = nothing)
     h = Dict(
-        "Authorization" => "Bearer $(client.api_key)",
+        "Authorization" => "Bearer " * client.api_key,
         "Content-Type" => "application/x-www-form-urlencoded"
     )
-    idempotency_key !== nothing && (h["Idempotency-Key"] = idempotency_key)
-    stripe_account !== nothing && (h["Stripe-Account"] = stripe_account)
-    stripe_version !== nothing && (h["Stripe-Version"] = stripe_version)
+    idempotency_key !== nothing && (h["Idempotency-Key"] = _validate_header("Idempotency-Key", idempotency_key))
+    stripe_account !== nothing && (h["Stripe-Account"] = _validate_header("Stripe-Account", stripe_account))
+    stripe_version !== nothing && (h["Stripe-Version"] = _validate_header("Stripe-Version", stripe_version))
     return h
 end
 
@@ -296,8 +309,7 @@ end
 
 _upper_hex_nibble(n::UInt8)::UInt8 = n < 0x0a ? UInt8('0') + n : UInt8('A') + (n - 0x0a)
 
-# Percent-encodes every byte outside RFC 3986's unreserved characters. HTTP's
-# escapeuri is not used here because `juliac --trim` cannot check its internals.
+# Percent-encode every byte outside RFC 3986's unreserved characters.
 function _uri_encode(s::String)::String
     io = IOBuffer()
     for b in codeunits(s)
@@ -317,19 +329,46 @@ end
 _form_encode(pairs::Vector{Pair{String,String}}) =
     join([string(_uri_encode(k), "=", _uri_encode(v)) for (k, v) in pairs], "&")
 
+function _path_segment(id::String)::String
+    (isempty(id) || id == "." || id == "..") &&
+        throw(ArgumentError("invalid Stripe resource id"))
+    for b in codeunits(id)
+        if b < 0x20 || b == 0x7f || b == UInt8('/') || b == UInt8('\\') ||
+           b == UInt8('?') || b == UInt8('#') || b == UInt8('%')
+            throw(ArgumentError("invalid Stripe resource id"))
+        end
+    end
+    return _uri_encode(id)
+end
+
+# Public callers supply unescaped path segments. Endpoint wrappers have
+# already encoded each resource id before calling _make_request.
+function _request_path(path::String)::String
+    relative = chopprefix(path, "/")
+    return join((_path_segment(String(part)) for part in eachsplit(relative, '/'; keepempty = true)), "/")
+end
+
 # Turns the HTTP errors that mean "Stripe refused the key" or "Stripe did not
 # answer" into AuthenticationError and ConnectionError; other errors propagate.
+# `redirect = false` ensures the API key is never forwarded to a redirect host.
 function _send(method::String, url::String, headers, body::Union{String,Nothing}, timeout::Int)
-    try
-        body === nothing && return HTTP.request(method, url, headers;
-            connect_timeout = CONNECT_TIMEOUT_SECONDS, request_timeout = timeout)
-        return HTTP.request(method, url, headers; body,
-            connect_timeout = CONNECT_TIMEOUT_SECONDS, request_timeout = timeout)
+    resp = try
+        if body === nothing
+            HTTP.request(method, url, headers;
+                redirect = false,
+                connect_timeout = CONNECT_TIMEOUT_SECONDS, request_timeout = timeout)
+        else
+            HTTP.request(method, url, headers; body,
+                redirect = false,
+                connect_timeout = CONNECT_TIMEOUT_SECONDS, request_timeout = timeout)
+        end
     catch e
         _throw_if_auth_error(e)
         _throw_if_unavailable(e)
         rethrow()
     end
+    200 <= resp.status < 300 || throw(HTTP.StatusError(resp))
+    return resp
 end
 
 function _make_request(::Type{T}, client::Client, method::String, path::String;
@@ -346,6 +385,40 @@ function _make_request(::Type{T}, client::Client, method::String, path::String;
     body_str = body === nothing ? nothing : _form_encode(form_params(body))
     response = _send(method, url, headers, body_str, client.timeout)
     return JSON.parse(String(response.body), T)
+end
+
+"""
+    request(T, method, path; body = nothing, query = nothing,
+            idempotency_key = nothing, stripe_account = nothing,
+            stripe_version = nothing) -> T
+    request(T, method, path, body, query, idempotency_key, stripe_account, stripe_version) -> T
+
+Send a Stripe REST API request to `path` (such as `"v1/customers"` or
+`"v1/payouts"`) using the scoped client from [`with_stripe`](@ref), and parse
+the JSON response as `T`. Pass a relative, unescaped path and supply query parameters
+separately in `query`. The 8-argument positional form avoids abstract keyword
+tuples when optional values are `Union{...,Nothing}` at runtime under
+`juliac --trim=safe`.
+"""
+function request(::Type{T}, method::String, path::String;
+                 body::Union{Dict{Symbol,Any},Nothing} = nothing,
+                 query::Union{Dict{Symbol,Any},Nothing} = nothing,
+                 idempotency_key::Union{String,Nothing} = nothing,
+                 stripe_account::Union{String,Nothing} = nothing,
+                 stripe_version::Union{String,Nothing} = nothing)::T where {T}
+    return request(T, method, path, body, query, idempotency_key, stripe_account, stripe_version)
+end
+
+function request(::Type{T}, method::String, path::String,
+                 body::Union{Dict{Symbol,Any},Nothing},
+                 query::Union{Dict{Symbol,Any},Nothing},
+                 idempotency_key::Union{String,Nothing},
+                 stripe_account::Union{String,Nothing},
+                 stripe_version::Union{String,Nothing})::T where {T}
+    !isempty(method) && all(c -> 'A' <= c <= 'Z', method) ||
+        throw(ArgumentError("Use an uppercase Stripe request method"))
+    return _make_request(T, _get_client(), method, _request_path(path);
+        body, query, idempotency_key, stripe_account, stripe_version)
 end
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -498,7 +571,8 @@ end
 
 """
 A PaymentIntent. Once `status` is `succeeded`, `latest_charge` is the id of the
-charge that collected its money ([`retrieve_charge`](@ref)).
+charge that collected its money ([`retrieve_charge`](@ref)). `payment_method` is the
+payment method ID when present.
 """
 @defaults struct PaymentIntent
     id::String
@@ -510,6 +584,7 @@ charge that collected its money ([`retrieve_charge`](@ref)).
     latest_charge::Union{String,Nothing} = nothing
     application_fee_amount::Union{Int,Nothing} = nothing
     metadata::Union{Dict{String,String},Nothing} = nothing
+    payment_method::Union{String,Nothing} = nothing
 end
 
 """
@@ -717,7 +792,8 @@ Fetch a Checkout Session. `expand` names fields to include in full, such as
 function retrieve_checkout_session(id::String; expand::Vector{String} = String[],
                                    stripe_account::Union{String,Nothing} = nothing)::CheckoutSession
     query = isempty(expand) ? nothing : Dict{Symbol,Any}(:expand => expand)
-    return _make_request(CheckoutSession, _get_client(), "GET", "v1/checkout/sessions/$id";
+    return _make_request(CheckoutSession, _get_client(), "GET",
+                         "v1/checkout/sessions/" * _path_segment(id);
                          query, stripe_account)
 end
 
@@ -728,7 +804,8 @@ Close an `open` Checkout Session so it can no longer be paid.
 """
 function expire_checkout_session(id::String;
                                  stripe_account::Union{String,Nothing} = nothing)::CheckoutSession
-    return _make_request(CheckoutSession, _get_client(), "POST", "v1/checkout/sessions/$id/expire";
+    return _make_request(CheckoutSession, _get_client(), "POST",
+                         ("v1/checkout/sessions/" * _path_segment(id)) * "/expire";
                          stripe_account)
 end
 
@@ -752,7 +829,7 @@ function list_checkout_session_line_items(id::String, stripe_account::Union{Stri
     query = Dict{Symbol,Any}(:limit => limit, :expand => ["data.taxes"])
     starting_after !== nothing && (query[:starting_after] = starting_after)
     return _make_request(ListResponse{LineItem}, _get_client(), "GET",
-                         "v1/checkout/sessions/$id/line_items"; query, stripe_account)
+                         ("v1/checkout/sessions/" * _path_segment(id)) * "/line_items"; query, stripe_account)
 end
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -795,7 +872,7 @@ Fetch a refund, for example to learn how a `pending` one ended when its webhook
 never arrived.
 """
 function retrieve_refund(id::String; stripe_account::Union{String,Nothing} = nothing)::Refund
-    return _make_request(Refund, _get_client(), "GET", "v1/refunds/$id"; stripe_account)
+    return _make_request(Refund, _get_client(), "GET", "v1/refunds/" * _path_segment(id); stripe_account)
 end
 
 """
@@ -857,7 +934,7 @@ retrieve_payment_intent(id::String; stripe_account::Union{String,Nothing} = noth
     retrieve_payment_intent(id, stripe_account)
 
 function retrieve_payment_intent(id::String, stripe_account::Union{String,Nothing})::PaymentIntent
-    return _make_request(PaymentIntent, _get_client(), "GET", "v1/payment_intents/$id";
+    return _make_request(PaymentIntent, _get_client(), "GET", "v1/payment_intents/" * _path_segment(id);
                          stripe_account, stripe_version = PAYMENT_INTENT_API_VERSION)
 end
 
@@ -871,7 +948,7 @@ retrieve_charge(id::String; stripe_account::Union{String,Nothing} = nothing) =
     retrieve_charge(id, stripe_account)
 
 function retrieve_charge(id::String, stripe_account::Union{String,Nothing})::Charge
-    return _make_request(Charge, _get_client(), "GET", "v1/charges/$id"; stripe_account)
+    return _make_request(Charge, _get_client(), "GET", "v1/charges/" * _path_segment(id); stripe_account)
 end
 
 """
@@ -882,7 +959,7 @@ has been refunded. The platform's own account makes this call, so it takes no
 `stripe_account`.
 """
 function retrieve_application_fee(id::String)::ApplicationFee
-    return _make_request(ApplicationFee, _get_client(), "GET", "v1/application_fees/$id")
+    return _make_request(ApplicationFee, _get_client(), "GET", "v1/application_fees/" * _path_segment(id))
 end
 
 """
@@ -914,7 +991,8 @@ function create_application_fee_refund(fee_id::String, amount::Union{Int,Nothing
     body = Dict{Symbol,Any}()
     amount !== nothing && (body[:amount] = amount)
     isempty(metadata) || (body[:metadata] = metadata)
-    return _make_request(FeeRefund, _get_client(), "POST", "v1/application_fees/$fee_id/refunds";
+    return _make_request(FeeRefund, _get_client(), "POST",
+                         ("v1/application_fees/" * _path_segment(fee_id)) * "/refunds";
                          body, idempotency_key)
 end
 
@@ -948,7 +1026,7 @@ Fetch a connected account. After onboarding, check `details_submitted` and
 `charges_enabled`.
 """
 function retrieve_account(id::String)::Account
-    return _make_request(Account, _get_client(), "GET", "v1/accounts/$id")
+    return _make_request(Account, _get_client(), "GET", "v1/accounts/" * _path_segment(id))
 end
 
 """
@@ -976,7 +1054,8 @@ end
 A one-time link into an Express or Custom account's Stripe dashboard.
 """
 function create_login_link(account_id::String)::LoginLink
-    return _make_request(LoginLink, _get_client(), "POST", "v1/accounts/$account_id/login_links")
+    return _make_request(LoginLink, _get_client(), "POST",
+                         ("v1/accounts/" * _path_segment(account_id)) * "/login_links")
 end
 
 """
@@ -1081,32 +1160,49 @@ end
 # ══════════════════════════════════════════════════════════════════════════════
 
 """
-    verify_webhook_signature(payload, signature, secret; tolerance = 300) -> Bool
+    verify_webhook_signature(payload, signature, secret; tolerance = 300, now_unix = round(Int64, time())) -> Bool
 
 Whether `signature`, the request's `Stripe-Signature` header, signs the raw
-request body `payload` with the endpoint secret `secret` (`whsec_...`), with a
-timestamp at most `tolerance` seconds from now. While a secret is being rolled,
-Stripe sends one `v1` signature per secret; any one of them may match.
+request body `payload` with the non-empty endpoint secret `secret` (`whsec_...`),
+with a timestamp at most `tolerance` seconds from `now_unix`. While a secret is
+being rolled, Stripe sends one `v1` signature per secret; any one of them may
+match. Duplicate `t=` timestamps, empty secrets, and negative tolerances are
+rejected.
 """
 function verify_webhook_signature(payload::String, signature::String, secret::String;
-                                  tolerance::Int = 300)::Bool
-    timestamp = ""
+                                  tolerance::Int = 300,
+                                  now_unix::Integer = round(Int64, time()))::Bool
+    (isempty(secret) || tolerance < 0) && return false
+    typemin(Int64) <= now_unix <= typemax(Int64) || return false
+    timestamp = nothing
     signatures = String[]
     for part in split(signature, ',')
         kv = split(strip(part), '=', limit = 2)
         length(kv) == 2 || continue
-        kv[1] == "t" && (timestamp = String(kv[2]))
-        kv[1] == "v1" && push!(signatures, String(kv[2]))
+        key = strip(kv[1])
+        val = String(strip(kv[2]))
+        if key == "t"
+            timestamp === nothing || return false
+            timestamp = val
+        elseif key == "v1"
+            push!(signatures, val)
+        end
     end
-    seconds = tryparse(Int, timestamp)
+    timestamp === nothing && return false
+    isempty(signatures) && return false
+    seconds = tryparse(Int64, timestamp)
     seconds === nothing && return false
-    abs(round(Int, time()) - seconds) > tolerance && return false
-    expected = bytes2hex(hmac_sha256(Vector{UInt8}(secret), "$timestamp.$payload"))
-    return any(s -> _secure_compare(expected, s), signatures)
+    abs(Int128(now_unix) - Int128(seconds)) <= Int128(tolerance) || return false
+    expected = bytes2hex(hmac_sha256(Vector{UInt8}(secret), string(timestamp, ".", payload)))
+    matched = false
+    for s in signatures
+        matched |= _secure_compare(expected, s)
+    end
+    return matched
 end
 
 """
-    construct_webhook_event(payload, signature, secret; tolerance = 300) -> WebhookEvent
+    construct_webhook_event(payload, signature, secret; tolerance = 300, now_unix = round(Int64, time())) -> WebhookEvent
 
 Check the signature as [`verify_webhook_signature`](@ref) does, then parse
 `payload`. Throws [`SignatureVerificationError`](@ref) when the check fails.
@@ -1118,20 +1214,23 @@ event.type == "account.updated" && handle(event.data["object"])
 ```
 """
 function construct_webhook_event(payload::String, signature::String, secret::String;
-                                 tolerance::Int = 300)::WebhookEvent
-    verify_webhook_signature(payload, signature, secret; tolerance) ||
+                                 tolerance::Int = 300,
+                                 now_unix::Integer = round(Int64, time()))::WebhookEvent
+    verify_webhook_signature(payload, signature, secret; tolerance, now_unix) ||
         throw(SignatureVerificationError())
     return JSON.parse(payload, WebhookEvent)
 end
 
 # Compares in time that does not depend on where the strings differ.
-function _secure_compare(a::String, b::String)
-    length(a) != length(b) && return false
-    result = 0
-    for (x, y) in zip(codeunits(a), codeunits(b))
-        result |= xor(x, y)
+function _secure_compare(a::String, b::String)::Bool
+    ncodeunits(a) == ncodeunits(b) || return false
+    ac = codeunits(a)
+    bc = codeunits(b)
+    result = 0x00
+    for i in eachindex(ac, bc)
+        result |= ac[i] ⊻ bc[i]
     end
-    return result == 0
+    return result == 0x00
 end
 
 end # module StripeClient

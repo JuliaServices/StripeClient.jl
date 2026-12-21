@@ -411,6 +411,89 @@ end
         @test SC.permanent_request_error_message(HTTP.StatusError(HTTP.Response(500, "{}"))) === nothing
         @test SC.permanent_request_error_message(HTTP.StatusError(HTTP.Response(429, "{}"))) === nothing
         @test SC.permanent_request_error_message(ErrorException("boom")) === nothing
+        @test SC.error_message(HTTP.StatusError(HTTP.Response(500, stripe_error("Downstream blip")))) == "Downstream blip"
+        @test SC.error_message(HTTP.StatusError(HTTP.Response(502, "bad gateway"))) == "Stripe rejected the request (HTTP 502)"
+    end
+
+    @testset "public request escape hatch, PaymentIntent.payment_method, and security hardening" begin
+        with_stub(ok("""{"id":"pi_9","object":"payment_intent","status":"succeeded","payment_method":"pm_card_1","latest_charge":"ch_9"}""")) do seen
+            pi = SC.retrieve_payment_intent("pi_9")
+            @test pi.payment_method == "pm_card_1"
+            old_form = SC.PaymentIntent("pi_9", "payment_intent", "succeeded", 1000, 1000, "usd", "ch_9", 25, nothing)
+            @test old_form.payment_method === nothing && old_form.application_fee_amount == 25
+            @test pi.latest_charge == "ch_9"
+        end
+
+        with_stub(ok("""{"id":"cus_1","object":"customer"}""")) do seen
+            resp = SC.request(Dict{String,Any}, "POST", "/v1/customers";
+                body = Dict{Symbol,Any}(:email => "a@example.com"),
+                query = Dict{Symbol,Any}(:expand => ["sources"]),
+                idempotency_key = "cus-k1", stripe_account = "acct_9", stripe_version = "2025-05-28.basil")
+            @test resp["id"] == "cus_1"
+            req = only(seen)
+            @test req.method == "POST"
+            @test req.target == "/v1/customers?expand%5B%5D=sources"
+            @test req.headers["Idempotency-Key"] == "cus-k1"
+            @test req.headers["Stripe-Account"] == "acct_9"
+            @test req.headers["Stripe-Version"] == "2025-05-28.basil"
+
+            # Positional trim-safe overload works identically.
+            resp2 = SC.request(Dict{String,Any}, "GET", "v1/customers", nothing, nothing, nothing, "acct_9", nothing)
+            @test resp2["id"] == "cus_1"
+            @test length(seen) == 2
+            SC.request(Dict{String,Any}, "GET", "v1/customers/demo name")
+            @test last(seen).target == "/v1/customers/demo%20name"
+        end
+
+        # Path traversal, query/fragment injection, control chars, and redirects are blocked.
+        with_stub(ok("{}")) do seen
+            for bad_id in ("", ".", "..", "acct_1/login_links", "acct_1?foo=1", "acct_1#frag", "acct_1%2Fevil", "acct_1\\evil", "acct_1\r\n")
+                @test_throws ArgumentError SC.retrieve_account(bad_id)
+                @test_throws ArgumentError SC.retrieve_checkout_session(bad_id)
+                @test_throws ArgumentError SC.retrieve_refund(bad_id)
+                @test_throws ArgumentError SC.retrieve_payment_intent(bad_id)
+                @test_throws ArgumentError SC.retrieve_charge(bad_id)
+                @test_throws ArgumentError SC.retrieve_application_fee(bad_id)
+                @test_throws ArgumentError SC.create_login_link(bad_id)
+            end
+            for path in ("", "/", "v1//accounts", "v1/./accounts", "//v1/accounts")
+                @test_throws ArgumentError SC.request(Dict{String,Any}, "GET", path)
+            end
+            @test_throws ArgumentError SC.request(Dict{String,Any}, "GET ", "v1/accounts")
+            @test_throws ArgumentError SC.request(Dict{String,Any}, "GET", "https://evil.example/v1/accounts")
+            @test_throws ArgumentError SC.request(Dict{String,Any}, "GET", "v1/accounts?foo=1")
+            @test_throws ArgumentError SC.request(Dict{String,Any}, "GET", "v1/accounts"; idempotency_key = "k\r\nX-Evil: 1")
+            @test_throws ArgumentError SC.request(Dict{String,Any}, "GET", "v1/accounts"; stripe_account = "acct_1\n")
+            @test_throws ArgumentError SC.request(Dict{String,Any}, "GET", "v1/accounts"; stripe_version = "2025\r")
+            @test isempty(seen)
+        end
+        @test_throws ArgumentError SC.with_stripe(() -> nothing, "sk_test\r\nEvil: 1")
+
+        # Redirects are NOT followed so the API key cannot leak to another host.
+        port, listener = Sockets.listenany(Sockets.localhost, 0)
+        close(listener)
+        redirect_hits = Ref(0)
+        server = HTTP.serve!("127.0.0.1", port) do req
+            redirect_hits[] += 1
+            if req.target == "/v1/accounts/acct_1"
+                return HTTP.Response(302, ["Location" => "http://127.0.0.1:$port/stolen"], "")
+            end
+            return HTTP.Response(200, ["Content-Type" => "application/json"], ACCOUNT)
+        end
+        try
+            err = try
+                SC.with_stripe(KEY; base_url = "http://127.0.0.1:$port") do
+                    SC.retrieve_account("acct_1")
+                end
+                nothing
+            catch e
+                e
+            end
+            @test err isa HTTP.StatusError && err.status == 302
+            @test redirect_hits[] == 1
+        finally
+            close(server)
+        end
     end
 
     @testset "a Stripe that never answers ends in a ConnectionError, sent once" begin
@@ -501,13 +584,22 @@ end
         @test !verify(old)
         @test verify(old; tolerance = 600)
         # While a secret is being rolled, Stripe signs with each secret.
-        rolled = signed(payload; secret = "whsec_old")
-        @test verify(rolled * ",v1=" * last(split(signed(payload), "v1=")))
+        stamp = 1700000000
+        rolled = signed(payload; t = stamp, secret = "whsec_old")
+        current = signed(payload; t = stamp)
+        @test verify(rolled * ",v1=" * last(split(current, "v1=")); now_unix = stamp)
         @test verify(signed(payload) * ",v0=ignored")
         @test !verify(String(last(split(signed(payload), ','))))   # no timestamp
         @test !verify("t=soon," * last(split(signed(payload), ',')))
         @test !verify(String(first(split(signed(payload), ','))))  # no signature
         @test !verify("")
+        # Hardening: empty secret, negative tolerance, duplicate timestamps, and multibyte v1 strings.
+        @test !SC.verify_webhook_signature(payload, signed(payload; secret = ""), "")
+        @test !verify(signed(payload); tolerance = -1)
+        @test !verify(signed(payload); now_unix = typemax(UInt128))
+        @test !verify("t=1700000000," * signed(payload; t = 1700000000); now_unix = 1700000000)
+        @test verify(signed(payload; t = 1700000000); now_unix = 1700000000)
+        @test !verify("t=1700000000,v1=" * "é"^64; now_unix = 1700000000)
 
         event = SC.construct_webhook_event(payload, signed(payload), secret)
         @test event isa SC.WebhookEvent
