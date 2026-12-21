@@ -28,6 +28,8 @@ function optional_requests(account::Union{String,Nothing}, amount::Union{Int,Not
     passed += attempt("retrieve_charge positional", () -> SC.retrieve_charge("ch_1", account))
     passed += attempt("create_application_fee_refund positional",
         () -> SC.create_application_fee_refund("fee_1", amount, key, Dict{String,String}()))
+    passed += attempt("request positional",
+        () -> SC.request(SC.PaymentIntent, "GET", "v1/payment_intents/pi_1", nothing, nothing, key, account, nothing))
     return passed
 end
 
@@ -89,9 +91,9 @@ function (@main)(args::Vector{String})::Cint
     catch e
         e isa SC.SignatureVerificationError
     end
-    println(Core.stdout, "requests ended in ConnectionError: ", passed, " of 25")
+    println(Core.stdout, "requests ended in ConnectionError: ", passed, " of 26")
     println(Core.stdout, "webhook event: ", event.type, ", wrong secret rejected: ", rejected)
     message = SC.permanent_request_error_message(SC.ConnectionError("x"))
     println(Core.stdout, "permanent message for a ConnectionError: ", message === nothing ? "none" : message)
-    return passed == 25 && rejected ? 0 : 1
+    return passed == 26 && rejected ? 0 : 1
 end
