@@ -188,6 +188,17 @@ end
             SC.expire_checkout_session("cs_test_a1")
             @test (seen[3].method, seen[3].target) == ("POST", "/v1/checkout/sessions/cs_test_a1/expire")
             @test seen[3].headers["Stripe-Account"] == ""
+
+            # Positional trim-safe overloads accept runtime Union{String,Nothing} arguments.
+            acct::Union{String,Nothing} = "acct_1"
+            idem::Union{String,Nothing} = "order-43"
+            SC.create_checkout_session(Dict{Symbol,Any}(:mode => "payment", :success_url => "https://example.com/ok"), acct, idem)
+            @test seen[4].headers["Stripe-Account"] == "acct_1"
+            @test seen[4].headers["Idempotency-Key"] == "order-43"
+            SC.retrieve_checkout_session("cs_test_a1", String["total_details.breakdown"], acct)
+            @test seen[5].target == "/v1/checkout/sessions/cs_test_a1?expand%5B%5D=total_details.breakdown"
+            SC.expire_checkout_session("cs_test_a1", acct)
+            @test seen[6].headers["Stripe-Account"] == "acct_1"
         end
     end
 
@@ -270,6 +281,21 @@ end
                 Set(["payment_intent=pi_1", "amount=300", "metadata%5Battempt%5D=a1"])
 
             @test SC.retrieve_refund("re_1"; stripe_account = "acct_1").status == "succeeded"
+
+            # Positional trim-safe overloads for tax locations, tax products, and refunds.
+            idem::Union{String,Nothing} = "pos-key-1"
+            acct::Union{String,Nothing} = "acct_1"
+            amt::Union{Int,Nothing} = 450
+            @test SC.create_tax_location("acct_1", "Main gym",
+                Dict{Symbol,Any}(:line1 => "1 Main St", :country => "US"), idem).id == "taxloc_1"
+            @test seen[end].headers["Idempotency-Key"] == "pos-key-1"
+            @test SC.create_tax_product("acct_1", "Entry", "txcd_20030000", "taxloc_1",
+                Dict("event" => "E1"), idem).tax_code == "txcd_20030000"
+            @test seen[end].headers["Idempotency-Key"] == "pos-key-1"
+            @test SC.create_refund("pi_1", amt, acct, idem, true, Dict("attempt" => "a2")).status == "pending"
+            @test seen[end].headers["Idempotency-Key"] == "pos-key-1"
+            @test SC.retrieve_refund("re_1", acct).status == "succeeded"
+            @test seen[end].headers["Stripe-Account"] == "acct_1"
         end
     end
 
@@ -378,7 +404,9 @@ end
         page(target) = occursin("starting_after=re_2", target) ? last_page : first_page
         with_stub((method, target) -> (200, page(target))) do seen
             @test SC.refunded_total("pi_1"; stripe_account = "acct_1") == 700
-            @test length(seen) == 2
+            @test SC.refunded_total("pi_1", "acct_1") == 700
+            @test length(SC.list_refunds("pi_1", "acct_1", 100, nothing).data) == 2
+            @test length(seen) == 5
             for request in seen
                 query = Set(split(last(split(request.target, '?')), '&'))
                 @test "payment_intent=pi_1" in query && "limit=100" in query
@@ -593,13 +621,17 @@ end
         @test !verify("t=soon," * last(split(signed(payload), ',')))
         @test !verify(String(first(split(signed(payload), ','))))  # no signature
         @test !verify("")
-        # Hardening: empty secret, negative tolerance, duplicate timestamps, and multibyte v1 strings.
+        # Hardening: empty/blank secret, negative tolerance, duplicate/signed timestamps, and malformed v1 digests.
         @test !SC.verify_webhook_signature(payload, signed(payload; secret = ""), "")
+        @test !SC.verify_webhook_signature(payload, signed(payload; secret = "   "), "   ")
         @test !verify(signed(payload); tolerance = -1)
         @test !verify(signed(payload); now_unix = typemax(UInt128))
         @test !verify("t=1700000000," * signed(payload; t = 1700000000); now_unix = 1700000000)
+        @test !verify("t=+1700000000,v1=" * bytes2hex(hmac_sha256(Vector{UInt8}(secret), "+1700000000." * payload)); now_unix = 1700000000)
+        @test !verify("t=-1,v1=" * bytes2hex(hmac_sha256(Vector{UInt8}(secret), "-1." * payload)); now_unix = 0)
         @test verify(signed(payload; t = 1700000000); now_unix = 1700000000)
         @test !verify("t=1700000000,v1=" * "é"^64; now_unix = 1700000000)
+        @test !verify("t=1700000000,v1=" * uppercase(last(split(signed(payload; t = 1700000000), "v1="))); now_unix = 1700000000)
 
         event = SC.construct_webhook_event(payload, signed(payload), secret)
         @test event isa SC.WebhookEvent

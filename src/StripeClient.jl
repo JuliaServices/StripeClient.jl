@@ -212,9 +212,9 @@ function _validate_header(name::String, value::String)
     return value
 end
 
-function _headers(client::Client; idempotency_key::Union{String,Nothing} = nothing,
-                  stripe_account::Union{String,Nothing} = nothing,
-                  stripe_version::Union{String,Nothing} = nothing)
+function _headers(client::Client, idempotency_key::Union{String,Nothing},
+                  stripe_account::Union{String,Nothing},
+                  stripe_version::Union{String,Nothing})
     h = Dict(
         "Authorization" => "Bearer " * client.api_key,
         "Content-Type" => "application/x-www-form-urlencoded"
@@ -371,14 +371,14 @@ function _send(method::String, url::String, headers, body::Union{String,Nothing}
     return resp
 end
 
-function _make_request(::Type{T}, client::Client, method::String, path::String;
+function _make_request(::Type{T}, client::Client, method::String, path::String,
                        body::Union{Dict{Symbol,Any},Nothing} = nothing,
                        query::Union{Dict{Symbol,Any},Nothing} = nothing,
                        idempotency_key::Union{String,Nothing} = nothing,
                        stripe_account::Union{String,Nothing} = nothing,
                        stripe_version::Union{String,Nothing} = nothing) where {T}
     url = string(client.base_url, "/", path)
-    headers = _headers(client; idempotency_key, stripe_account, stripe_version)
+    headers = _headers(client, idempotency_key, stripe_account, stripe_version)
     if query !== nothing && !isempty(query)
         url = string(url, "?", _form_encode(form_params(query)))
     end
@@ -417,7 +417,7 @@ function request(::Type{T}, method::String, path::String,
                  stripe_version::Union{String,Nothing})::T where {T}
     !isempty(method) && all(c -> 'A' <= c <= 'Z', method) ||
         throw(ArgumentError("Use an uppercase Stripe request method"))
-    return _make_request(T, _get_client(), method, _request_path(path);
+    return _make_request(T, _get_client(), method, _request_path(path),
         body, query, idempotency_key, stripe_account, stripe_version)
 end
 
@@ -760,6 +760,7 @@ end
 
 """
     create_checkout_session(params; stripe_account = nothing, idempotency_key = nothing) -> CheckoutSession
+    create_checkout_session(params, stripe_account, idempotency_key) -> CheckoutSession
 
 Create a Checkout Session from `params`, Stripe's create parameters as a
 `Dict{Symbol,Any}` (see [`form_params`](@ref) for the value types it takes).
@@ -778,12 +779,19 @@ StripeClient.create_checkout_session(Dict{Symbol,Any}(
 function create_checkout_session(params::Dict{Symbol,Any};
                                  stripe_account::Union{String,Nothing} = nothing,
                                  idempotency_key::Union{String,Nothing} = nothing)::CheckoutSession
-    return _make_request(CheckoutSession, _get_client(), "POST", "v1/checkout/sessions";
-                         body = params, idempotency_key, stripe_account)
+    return create_checkout_session(params, stripe_account, idempotency_key)
+end
+
+function create_checkout_session(params::Dict{Symbol,Any},
+                                 stripe_account::Union{String,Nothing},
+                                 idempotency_key::Union{String,Nothing})::CheckoutSession
+    return _make_request(CheckoutSession, _get_client(), "POST", "v1/checkout/sessions",
+                         params, nothing, idempotency_key, stripe_account, nothing)
 end
 
 """
     retrieve_checkout_session(id; expand = String[], stripe_account = nothing) -> CheckoutSession
+    retrieve_checkout_session(id, expand, stripe_account) -> CheckoutSession
 
 Fetch a Checkout Session. `expand` names fields to include in full, such as
 `"total_details.breakdown"`. Fields this struct keeps as ids (`payment_intent`,
@@ -791,22 +799,33 @@ Fetch a Checkout Session. `expand` names fields to include in full, such as
 """
 function retrieve_checkout_session(id::String; expand::Vector{String} = String[],
                                    stripe_account::Union{String,Nothing} = nothing)::CheckoutSession
+    return retrieve_checkout_session(id, expand, stripe_account)
+end
+
+function retrieve_checkout_session(id::String, expand::Vector{String},
+                                   stripe_account::Union{String,Nothing})::CheckoutSession
     query = isempty(expand) ? nothing : Dict{Symbol,Any}(:expand => expand)
     return _make_request(CheckoutSession, _get_client(), "GET",
-                         "v1/checkout/sessions/" * _path_segment(id);
-                         query, stripe_account)
+                         "v1/checkout/sessions/" * _path_segment(id),
+                         nothing, query, nothing, stripe_account, nothing)
 end
 
 """
     expire_checkout_session(id; stripe_account = nothing) -> CheckoutSession
+    expire_checkout_session(id, stripe_account) -> CheckoutSession
 
 Close an `open` Checkout Session so it can no longer be paid.
 """
 function expire_checkout_session(id::String;
                                  stripe_account::Union{String,Nothing} = nothing)::CheckoutSession
+    return expire_checkout_session(id, stripe_account)
+end
+
+function expire_checkout_session(id::String,
+                                 stripe_account::Union{String,Nothing})::CheckoutSession
     return _make_request(CheckoutSession, _get_client(), "POST",
-                         ("v1/checkout/sessions/" * _path_segment(id)) * "/expire";
-                         stripe_account)
+                         ("v1/checkout/sessions/" * _path_segment(id)) * "/expire",
+                         nothing, nothing, nothing, stripe_account, nothing)
 end
 
 """
@@ -829,7 +848,8 @@ function list_checkout_session_line_items(id::String, stripe_account::Union{Stri
     query = Dict{Symbol,Any}(:limit => limit, :expand => ["data.taxes"])
     starting_after !== nothing && (query[:starting_after] = starting_after)
     return _make_request(ListResponse{LineItem}, _get_client(), "GET",
-                         ("v1/checkout/sessions/" * _path_segment(id)) * "/line_items"; query, stripe_account)
+                         ("v1/checkout/sessions/" * _path_segment(id)) * "/line_items",
+                         nothing, query, nothing, stripe_account, nothing)
 end
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -840,6 +860,8 @@ end
     create_refund(; payment_intent, amount = nothing, stripe_account = nothing,
                   idempotency_key = nothing, refund_application_fee = false,
                   metadata = Dict{String,String}()) -> Refund
+    create_refund(payment_intent, amount, stripe_account, idempotency_key,
+                  refund_application_fee, metadata) -> Refund
 
 Refund a PaymentIntent in full (`amount = nothing`) or in part (`amount` in the
 smallest currency unit). For a direct charge, pass the connected account as
@@ -857,27 +879,43 @@ function create_refund(; payment_intent::String, amount::Union{Int,Nothing} = no
                        idempotency_key::Union{String,Nothing} = nothing,
                        refund_application_fee::Bool = false,
                        metadata::Dict{String,String} = Dict{String,String}())::Refund
+    return create_refund(payment_intent, amount, stripe_account, idempotency_key,
+                         refund_application_fee, metadata)
+end
+
+function create_refund(payment_intent::String, amount::Union{Int,Nothing},
+                       stripe_account::Union{String,Nothing},
+                       idempotency_key::Union{String,Nothing},
+                       refund_application_fee::Bool,
+                       metadata::Dict{String,String})::Refund
     body = Dict{Symbol,Any}(:payment_intent => payment_intent)
     amount !== nothing && (body[:amount] = amount)
     refund_application_fee && (body[:refund_application_fee] = true)
     isempty(metadata) || (body[:metadata] = metadata)
-    return _make_request(Refund, _get_client(), "POST", "v1/refunds";
-                         body, idempotency_key, stripe_account)
+    return _make_request(Refund, _get_client(), "POST", "v1/refunds",
+                         body, nothing, idempotency_key, stripe_account, nothing)
 end
 
 """
     retrieve_refund(id; stripe_account = nothing) -> Refund
+    retrieve_refund(id, stripe_account) -> Refund
 
 Fetch a refund, for example to learn how a `pending` one ended when its webhook
 never arrived.
 """
 function retrieve_refund(id::String; stripe_account::Union{String,Nothing} = nothing)::Refund
-    return _make_request(Refund, _get_client(), "GET", "v1/refunds/" * _path_segment(id); stripe_account)
+    return retrieve_refund(id, stripe_account)
+end
+
+function retrieve_refund(id::String, stripe_account::Union{String,Nothing})::Refund
+    return _make_request(Refund, _get_client(), "GET", "v1/refunds/" * _path_segment(id),
+                         nothing, nothing, nothing, stripe_account, nothing)
 end
 
 """
     list_refunds(; payment_intent, stripe_account = nothing, limit = 100,
                  starting_after = nothing) -> ListResponse{Refund}
+    list_refunds(payment_intent, stripe_account, limit, starting_after) -> ListResponse{Refund}
 
 One page of a PaymentIntent's refunds, newest first, on the account that owns
 the charge.
@@ -886,30 +924,34 @@ function list_refunds(; payment_intent::String,
                       stripe_account::Union{String,Nothing} = nothing,
                       limit::Int = 100,
                       starting_after::Union{String,Nothing} = nothing)::ListResponse{Refund}
-    return _list_refunds(payment_intent, stripe_account, limit, starting_after)
+    return list_refunds(payment_intent, stripe_account, limit, starting_after)
 end
 
-# Positional, so a caller can pass a `Union{String,Nothing}` cursor: as a keyword,
-# it makes the keyword tuple's type abstract, which `juliac --trim` rejects.
-function _list_refunds(payment_intent::String, stripe_account::Union{String,Nothing},
-                       limit::Int, starting_after::Union{String,Nothing})::ListResponse{Refund}
+function list_refunds(payment_intent::String, stripe_account::Union{String,Nothing},
+                      limit::Int, starting_after::Union{String,Nothing})::ListResponse{Refund}
     query = Dict{Symbol,Any}(:payment_intent => payment_intent, :limit => limit)
     starting_after !== nothing && (query[:starting_after] = starting_after)
-    return _make_request(ListResponse{Refund}, _get_client(), "GET", "v1/refunds";
-                         query, stripe_account)
+    return _make_request(ListResponse{Refund}, _get_client(), "GET", "v1/refunds",
+                         nothing, query, nothing, stripe_account, nothing)
 end
 
 """
     refunded_total(payment_intent; stripe_account = nothing) -> Int
+    refunded_total(payment_intent, stripe_account) -> Int
 
 The sum of a PaymentIntent's `succeeded` refunds, across every page.
 """
 function refunded_total(payment_intent::String;
                         stripe_account::Union{String,Nothing} = nothing)::Int
+    return refunded_total(payment_intent, stripe_account)
+end
+
+function refunded_total(payment_intent::String,
+                        stripe_account::Union{String,Nothing})::Int
     total = 0
     cursor = nothing
     while true
-        page = _list_refunds(payment_intent, stripe_account, 100, cursor)
+        page = list_refunds(payment_intent, stripe_account, 100, cursor)
         for refund in page.data
             lowercase(something(refund.status, "")) == "succeeded" || continue
             total += something(refund.amount, 0)
@@ -934,8 +976,8 @@ retrieve_payment_intent(id::String; stripe_account::Union{String,Nothing} = noth
     retrieve_payment_intent(id, stripe_account)
 
 function retrieve_payment_intent(id::String, stripe_account::Union{String,Nothing})::PaymentIntent
-    return _make_request(PaymentIntent, _get_client(), "GET", "v1/payment_intents/" * _path_segment(id);
-                         stripe_account, stripe_version = PAYMENT_INTENT_API_VERSION)
+    return _make_request(PaymentIntent, _get_client(), "GET", "v1/payment_intents/" * _path_segment(id),
+                         nothing, nothing, nothing, stripe_account, PAYMENT_INTENT_API_VERSION)
 end
 
 """
@@ -948,7 +990,8 @@ retrieve_charge(id::String; stripe_account::Union{String,Nothing} = nothing) =
     retrieve_charge(id, stripe_account)
 
 function retrieve_charge(id::String, stripe_account::Union{String,Nothing})::Charge
-    return _make_request(Charge, _get_client(), "GET", "v1/charges/" * _path_segment(id); stripe_account)
+    return _make_request(Charge, _get_client(), "GET", "v1/charges/" * _path_segment(id),
+                         nothing, nothing, nothing, stripe_account, nothing)
 end
 
 """
@@ -992,8 +1035,8 @@ function create_application_fee_refund(fee_id::String, amount::Union{Int,Nothing
     amount !== nothing && (body[:amount] = amount)
     isempty(metadata) || (body[:metadata] = metadata)
     return _make_request(FeeRefund, _get_client(), "POST",
-                         ("v1/application_fees/" * _path_segment(fee_id)) * "/refunds";
-                         body, idempotency_key)
+                         ("v1/application_fees/" * _path_segment(fee_id)) * "/refunds",
+                         body, nothing, idempotency_key, nothing, nothing)
 end
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1016,7 +1059,7 @@ StripeClient.create_account(Dict{Symbol,Any}(
 ```
 """
 function create_account(params::Dict{Symbol,Any})::Account
-    return _make_request(Account, _get_client(), "POST", "v1/accounts"; body = params)
+    return _make_request(Account, _get_client(), "POST", "v1/accounts", params)
 end
 
 """
@@ -1045,7 +1088,7 @@ function create_account_link(; account::String, refresh_url::String, return_url:
         :return_url => return_url,
         :type => type
     )
-    return _make_request(AccountLink, _get_client(), "POST", "v1/account_links"; body)
+    return _make_request(AccountLink, _get_client(), "POST", "v1/account_links", body)
 end
 
 """
@@ -1093,7 +1136,7 @@ function create_tax_account_session(account_id::String)::AccountSession
             :tax_registrations => Dict{Symbol,Any}(:enabled => true),
         ),
     )
-    return _make_request(AccountSession, _get_client(), "POST", "v1/account_sessions"; body)
+    return _make_request(AccountSession, _get_client(), "POST", "v1/account_sessions", body)
 end
 
 """
@@ -1102,7 +1145,8 @@ end
 A connected account's Stripe Tax settings.
 """
 function retrieve_tax_settings(stripe_account::String)::TaxSettings
-    return _make_request(TaxSettings, _get_client(), "GET", "v1/tax/settings"; stripe_account)
+    return _make_request(TaxSettings, _get_client(), "GET", "v1/tax/settings",
+                         nothing, nothing, nothing, stripe_account, nothing)
 end
 
 """
@@ -1112,11 +1156,13 @@ The first page of a connected account's tax registrations.
 """
 function list_tax_registrations(stripe_account::String)::ListResponse{TaxRegistration}
     return _make_request(ListResponse{TaxRegistration}, _get_client(), "GET",
-                         "v1/tax/registrations"; stripe_account)
+                         "v1/tax/registrations",
+                         nothing, nothing, nothing, stripe_account, nothing)
 end
 
 """
     create_tax_location(stripe_account, description, address; idempotency_key = nothing) -> TaxLocation
+    create_tax_location(stripe_account, description, address, idempotency_key) -> TaxLocation
 
 Create a performance location (where a taxable service such as an event takes
 place) on a connected account. `address` holds Stripe's address fields, such as
@@ -1125,15 +1171,23 @@ place) on a connected account. `address` holds Stripe's address fields, such as
 function create_tax_location(stripe_account::String, description::String,
                              address::Dict{Symbol,Any};
                              idempotency_key::Union{String,Nothing} = nothing)::TaxLocation
-    return _make_request(TaxLocation, _get_client(), "POST", "v1/tax/locations";
-        body = Dict{Symbol,Any}(:type => "performance", :description => description,
-                                :address => address),
-        idempotency_key, stripe_account, stripe_version = TAX_API_VERSION)
+    return create_tax_location(stripe_account, description, address, idempotency_key)
+end
+
+function create_tax_location(stripe_account::String, description::String,
+                             address::Dict{Symbol,Any},
+                             idempotency_key::Union{String,Nothing})::TaxLocation
+    return _make_request(TaxLocation, _get_client(), "POST", "v1/tax/locations",
+        Dict{Symbol,Any}(:type => "performance", :description => description,
+                         :address => address),
+        nothing, idempotency_key, stripe_account, TAX_API_VERSION)
 end
 
 """
     create_tax_product(stripe_account, name, tax_code, tax_location_id;
                        metadata = Dict{String,String}(), idempotency_key = nothing) -> Product
+    create_tax_product(stripe_account, name, tax_code, tax_location_id,
+                       metadata, idempotency_key) -> Product
 
 Create a Product on a connected account whose tax is figured from `tax_code` at
 the performance location `tax_location_id`. Use it in a direct charge on the same
@@ -1143,8 +1197,16 @@ function create_tax_product(stripe_account::String, name::String, tax_code::Stri
                             tax_location_id::String;
                             metadata::Dict{String,String} = Dict{String,String}(),
                             idempotency_key::Union{String,Nothing} = nothing)::Product
-    return _make_request(Product, _get_client(), "POST", "v1/products";
-        body = Dict{Symbol,Any}(
+    return create_tax_product(stripe_account, name, tax_code, tax_location_id,
+                              metadata, idempotency_key)
+end
+
+function create_tax_product(stripe_account::String, name::String, tax_code::String,
+                            tax_location_id::String,
+                            metadata::Dict{String,String},
+                            idempotency_key::Union{String,Nothing})::Product
+    return _make_request(Product, _get_client(), "POST", "v1/products",
+        Dict{Symbol,Any}(
             :name => name,
             :metadata => metadata,
             :tax_details => Dict{Symbol,Any}(
@@ -1152,12 +1214,32 @@ function create_tax_product(stripe_account::String, name::String, tax_code::Stri
                 :performance_location => tax_location_id,
             ),
         ),
-        idempotency_key, stripe_account, stripe_version = TAX_API_VERSION)
+        nothing, idempotency_key, stripe_account, TAX_API_VERSION)
 end
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Webhooks
 # ══════════════════════════════════════════════════════════════════════════════
+
+function _is_ascii_digits(value::AbstractString)::Bool
+    n = ncodeunits(value)
+    n > 0 || return false
+    for i in 1:n
+        b = codeunit(value, i)
+        (UInt8('0') <= b <= UInt8('9')) || return false
+    end
+    return true
+end
+
+function _is_hex_sha256(value::AbstractString)::Bool
+    ncodeunits(value) == 64 || return false
+    for i in 1:64
+        b = codeunit(value, i)
+        ok = (UInt8('0') <= b <= UInt8('9')) || (UInt8('a') <= b <= UInt8('f'))
+        ok || return false
+    end
+    return true
+end
 
 """
     verify_webhook_signature(payload, signature, secret; tolerance = 300, now_unix = round(Int64, time())) -> Bool
@@ -1166,13 +1248,14 @@ Whether `signature`, the request's `Stripe-Signature` header, signs the raw
 request body `payload` with the non-empty endpoint secret `secret` (`whsec_...`),
 with a timestamp at most `tolerance` seconds from `now_unix`. While a secret is
 being rolled, Stripe sends one `v1` signature per secret; any one of them may
-match. Duplicate `t=` timestamps, empty secrets, and negative tolerances are
+match. Duplicate or non-digit `t=` timestamps, blank secrets, negative
+tolerances, and headers with no 64-character lowercase hex `v1=` digest are
 rejected.
 """
 function verify_webhook_signature(payload::String, signature::String, secret::String;
                                   tolerance::Int = 300,
                                   now_unix::Integer = round(Int64, time()))::Bool
-    (isempty(secret) || tolerance < 0) && return false
+    (isempty(strip(secret)) || tolerance < 0) && return false
     typemin(Int64) <= now_unix <= typemax(Int64) || return false
     timestamp = nothing
     signatures = String[]
@@ -1182,10 +1265,10 @@ function verify_webhook_signature(payload::String, signature::String, secret::St
         key = strip(kv[1])
         val = String(strip(kv[2]))
         if key == "t"
-            timestamp === nothing || return false
+            (timestamp === nothing && _is_ascii_digits(val)) || return false
             timestamp = val
         elseif key == "v1"
-            push!(signatures, val)
+            _is_hex_sha256(val) && push!(signatures, val)
         end
     end
     timestamp === nothing && return false
